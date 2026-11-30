@@ -1171,7 +1171,8 @@ cc.Class({
         var base = canvas ? canvas.getChildByName("zhanjiWin") : null;
         if(!canvas || !base){ return; }
         var old = canvas.getChildByName("zhanjiPick");
-        if(old){ old.destroy(); }
+        //destroy在帧末才执行,先移出节点树,否则下面的同名查找会拿到旧弹窗,把关闭事件绑错节点
+        if(old){ old.removeFromParent(); old.destroy(); }
         var win = cc.instantiate(base);
         win.name = "zhanjiPick";
         win.active = true;

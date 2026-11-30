@@ -73,6 +73,17 @@ function checkRoomAutoDissolve(room, userMgr, now){
         dissolveIdleRoom(room);
         return;
     }
+    //牌局进行中不按"挂机/掉线"解散整房:宝宝等玩法由服务端自动推进阶段(摆牌/确认/结算超时),
+    //挂机或掉线的玩家可以长时间不发任何消息;而十局这类长局必然超过 auto_dissolve_seconds,
+    //按单人无动作/离线解散会导致牌局中途整房被解散. 牌局结束后的清理仍走下面的检查.
+    try{
+        //isPlaying 在整个对局(含结算阶段)期间为 true; 老玩法没有该接口时退回 hasBegan
+        if(room.gameMgr && typeof room.gameMgr.isPlaying === "function"){
+            if(room.gameMgr.isPlaying(roomId)){ return; }
+        }else if(room.gameMgr && typeof room.gameMgr.hasBegan === "function" && room.gameMgr.hasBegan(roomId)){
+            return;
+        }
+    }catch(e){}
     //按玩法配置的秒数检查:任一玩家断线超时或在线无动作超时 → 解散
     var conf = room.conf || {};
     var type = conf.game_type || conf.type || null;
@@ -82,6 +93,27 @@ function checkRoomAutoDissolve(room, userMgr, now){
         var sec = (cfg && cfg.auto_dissolve_seconds != null ? cfg.auto_dissolve_seconds : 300);
         if(!(sec > 0)){ sec = 300; }
         var limit = sec * 1000;
+        //宝宝未开局:只清退超时且未准备的玩家,不能因一个人未准备就解散整桌、误清已准备玩家
+        if(type == "baobao_mian" || type == "baobao_shou"){
+            for(var bi = 0; bi < room.seats.length; ++bi){
+                var bs = room.seats[bi];
+                var buid = bs.userId;
+                if(buid <= 0 || bs.ready){ continue; }
+                if(userMgr.isOnline(buid)){
+                    var bAct = userMgr.getLastActivity(buid);
+                    if(bAct > 0 && (now - bAct) >= limit){
+                        exitIdleUnreadyUser(room,bi,"no activity " + sec + "s");
+                    }
+                }
+                else{
+                    var bOff = userMgr.getOfflineSince(buid);
+                    if(bOff > 0 && (now - bOff) >= limit){
+                        exitIdleUnreadyUser(room,bi,"offline " + sec + "s");
+                    }
+                }
+            }
+            return;
+        }
         //房间级检查:整桌人多久没有任何真实操作(心跳不算) → 解散。
         //比按下线状态判断可靠:两个人都不操作(哪怕还连着)也会按时解散, 不会一直占着牌桌
         var lastAct = room.lastActiveAt || ((room.createTime || 0) * 1000);
@@ -112,6 +144,25 @@ function checkRoomAutoDissolve(room, userMgr, now){
                 }
             }
         }
+    });
+}
+
+//宝宝准备超时单人退座:通知本人离开、通知同桌移除座位,其他准备/未准备玩家都保留
+function exitIdleUnreadyUser(room, seatIndex, reason){
+    var seat = room.seats[seatIndex];
+    if(seat == null || seat.userId <= 0 || seat.ready){ return; }
+    var roomId = room.id;
+    var userId = seat.userId;
+    var userMgr = require('./usermgr');
+    console.log('[roommgr] baby unready exit (' + reason + '): room=' + roomId + ' userId=' + userId);
+    userMgr.broacastInRoom('exit_notify_push',userId,userId,false);
+    userMgr.sendMsg(userId,'dispress_push',{});
+    exports.exitRoom(userId,function(){
+        if(rooms[roomId] !== room){ return; }
+        try{
+            if(room.gameMgr && room.gameMgr.onPlayerExit){ room.gameMgr.onPlayerExit(roomId,userId); }
+            require('./socket_service').broadcastClubUpdatePublic(roomId,room);
+        }catch(e){ console.log('[roommgr] baby unready exit notify error: ' + e.message); }
     });
 }
 
@@ -172,11 +223,14 @@ function getGameMgrByType(type){
 	if(type == "guanpai2" || type == "guanpai3"){
 		return require("./gamemgr_guanpai"); // 跑得快/关牌 2人/3人
 	}
+	if(type == "zppdk2" || type == "zppdk3"){
+		return require("./gamemgr_zppdk");   // 漳浦跑得快(无过/必须压牌/超时自动出) 2人/3人
+	}
 	if(type == "niuniu"){
 		return require("./gamemgr_niuniu");  // 抢庄牛牛
 	}
-	if(type == "sss2" || type == "sss4" || type == "sss6"){
-		return require("./gamemgr_sss");     // 十三水 2人/4人/6人
+	if(type == "sss6"){
+		return require("./gamemgr_sss");     // 十三水(6人)
 	}
 	if(type == "dzpk"){
 		return require("./gamemgr_dzpk");   // 德州扑克(仅服务端,无客户端场景)
@@ -327,7 +381,7 @@ function constructRoomFromDb(dbdata){
 exports.createRoom = function(creator,roomConf,gems,ip,port,callback){
 	var type = roomConf.type;
 	// 开放玩法: 宝宝(免摆/手摆) + 翻财神/包麻将/赖倒胡/自选财神/无金/跑得快/牛牛
-	var allowedTypes = ["baobao_mian","baobao_shou","zj","zj4","zj_bt","zj_lao","zj_zx","zj4_zx","wujin","wujin4","guanpai2","guanpai3","niuniu","sss2","sss4","sss6"];
+	var allowedTypes = ["baobao_mian","baobao_shou","zj","zj4","zj_bt","zj_lao","zj_zx","zj4_zx","wujin","wujin4","guanpai2","guanpai3","zppdk2","niuniu","sss6"];
 	if(allowedTypes.indexOf(type) < 0){
 		callback(1,null);
 		return;
@@ -482,7 +536,7 @@ exports.createRoom = function(creator,roomConf,gems,ip,port,callback){
 						}
 
 						// 十三水:摆牌超时来自 tai_rules.arrange_timeout(俱乐部/后台配置),默认30秒
-						if(type == "sss2" || type == "sss4" || type == "sss6"){
+						if(type == "sss6"){
 							conf.taiRules = roomConf.tai_rules || cfg.tai_rules || null;
 							var sssRules = conf.taiRules;
 							if(typeof sssRules === "string"){
