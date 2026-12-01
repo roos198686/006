@@ -208,7 +208,9 @@ cc.Class({
         this._settle1Done = true;       // 本局结算是否已看完(整场最后一局要先看完本局再弹总结算)
         this._summaryShown = false;     // 总结算弹窗是否已弹出
         this._roomEnd = false;          // 结算后房间人数不足, 无法再续局: 弹窗显示「退出房间」
-        this._backTimer = null;         // 被请出/断线后返回来源页的兜底定时器
+        this._backTimer = null;         // 被请出后返回来源页的兜底定时器
+        this._reconnecting = false;     // 锁屏/断网恢复: 自动重连原房间, 不主动退房
+        this._reconnectTimer = null;
         this._endDetail = null;         // 整场结束推送(endinfo 总分), 等本局结算关掉后使用
         this._settleClosedAt = 0;       // 本局结算关闭时刻: 用于统计到下一局开局的耗时
         // 房间内「设置」面板的退出房间按钮统一走这里(见 setting.js): 本局未结束则排队到结算后
@@ -238,9 +240,9 @@ cc.Class({
             // 回放模式: 从俱乐部「我的战绩/我的乐豆详情」的详情按钮进来, 只播录像, 不连房间也不恢复房间状态
             var rp = cc.vv && cc.vv.bbReplayData;
             if (rp) { this._enterReplay(rp); return; }
-            // UI全部就绪后再绑定dataEventHandler: 排队的重连补发事件此时才重放, 恢复流程不再因节点未初始化被吞
-            if (nm) nm.dataEventHandler = this.node;
+            // 先按缓存恢复基础牌桌, 再绑定并重放排队事件; 反过来的话 refreshFromState 会覆盖刚恢复的手牌/结算弹窗
             this.refreshFromState();
+            if (nm) nm.dataEventHandler = this.node;
         } catch (e) {
             console.error("[BB] onLoad failed: " + (e && e.message || e) + " @ " + (e && e.stack || ""));
         }
@@ -1584,25 +1586,45 @@ cc.Class({
                 }, 800);
             }
         });
-        // 宝宝场景没有重连组件: 断线即视为已离开房间, 3秒后回到进房前的页面(俱乐部进桌回俱乐部, 大厅进桌回大厅)
+        // 锁屏/断网只重连原房间, 不退房; 登录成功后服务端会补发当前手牌和结算状态
         this.node.on('disconnect', function () {
-            self.showTip("连接断开，正在返回…");
-            if (!self._backTimer) {
-                self._backTimer = setTimeout(function () {
-                    self._backTimer = null;
-                    if (cc.isValid(self.node) && !self._leaving) self.leaveRoom();
-                }, 3000);
-            }
-        });
-        this.node.on('reconnect', function () {
-            self.showTip("");
-            if (self._backTimer) { clearTimeout(self._backTimer); self._backTimer = null; }
+            if (self._leaving) return;
+            self.showTip("连接断开，正在重连…");
+            self._reconnectRoom();
         });
         // 服务端已释放座位并回包(exit_result): 立刻切场景, 不再空等固定时长
         this.node.on('exit_result', function () {
             if (self._exitTimer) { clearTimeout(self._exitTimer); self._exitTimer = null; }
             if (!self._leaving) self.leaveRoom();
         });
+    },
+
+    _reconnectRoom: function () {
+        if (this._reconnecting || this._leaving) return;
+        var roomId = cc.vv.userMgr.oldRoomId || (cc.vv.gameNetMgr && cc.vv.gameNetMgr.roomId);
+        if (!roomId) { this.leaveRoom(); return; }
+        this._reconnecting = true;
+        var self = this;
+        var retry = function () {
+            if (!cc.isValid(self.node) || self._leaving) return;
+            cc.vv.net.test(function (online) {
+                if (!cc.isValid(self.node) || self._leaving) return;
+                if (!online) {
+                    self._reconnectTimer = setTimeout(retry, 3000);
+                    return;
+                }
+                self.showTip("正在恢复牌局…");
+                cc.vv.userMgr.enterRoom(roomId, function (ret) {
+                    if (!cc.isValid(self.node)) return;
+                    self._reconnecting = false;
+                    if (ret && ret.errcode === 0) return;
+                    cc.vv.userMgr.oldRoomId = null;
+                    if (cc.vv.gameNetMgr) cc.vv.gameNetMgr.clearRoomState();
+                    self.leaveRoom();
+                });
+            });
+        };
+        retry();
     },
 
     // 预加载退出后要返回的场景(牌桌大厅=club场景): 房间内提前把场景资源加载好,
@@ -1615,7 +1637,7 @@ cc.Class({
     refreshFromState: function () {
         var nm = cc.vv.gameNetMgr;
         this.updateRoomInfo();
-        if (nm.gamestate == "begin" && ((nm.bbMyCards && nm.bbMyCards.length > 0) || nm.bbWatching)) {
+        if ((nm.bbMyCards && nm.bbMyCards.length > 0) || nm.bbWatching) {
             this._started = true;
             this._final = false;
             this._gameType = nm.bbGameType;
@@ -2039,6 +2061,7 @@ cc.Class({
 
     onDestroy: function () {
         if (this._backTimer) { clearTimeout(this._backTimer); this._backTimer = null; }
+        if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
         if (cc.vv && cc.vv.bbExitHook) cc.vv.bbExitHook = null;
         this._stopCountdown(); this._stopDeal();
         // 回放退出/场景切换: 还原被回放临时改写的房间状态, 之后正常进房不受影响

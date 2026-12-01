@@ -3,7 +3,7 @@ name: Build Native Packages
 # 发布版本号: APK 内置热更清单版本和安装包 versionName 都用它
 # 必须 >= 线上热更版本; 上传后台"APP发布"时填的版本号也要与它一致
 env:
-  APP_VERSION: "1.0.41"
+  APP_VERSION: "1.0.42"
 
 on:
   push:

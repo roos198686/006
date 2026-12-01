@@ -260,21 +260,38 @@ cc.Class({
         //调用 retain() 会抛 TypeError; start() 抛异常后引擎每帧重入 start, 表现为页面一直闪
         this._hotAm = am;
         this._hotFailCount = 0;
+        this._hotManifestRetry = 0;
         this._hotDlStartAt = Date.now();
         this._hotDoneFiles = -1;
         this._hotTotalFiles = -1;
-        am.setVerifyCallback(function(path, asset){
-            return true; //资源校验放行(清单md5校验由引擎下载完整性保障, 这里不做二次md5)
-        });
+        //不注册自定义校验回调: 交给引擎按清单 md5 校验, 避免半截/损坏文件被放行后启动白屏
         am.setEventCallback(function(event){
             var code = event.getEventCode();
             console.error("[HotUpdate] event:" + code + " " + (event.getMessage ? (event.getMessage() || "") : ""));
             var EV = jsb.EventAssetsManager;
             switch(code){
                 case EV.ERROR_NO_LOCAL_MANIFEST:
+                    //包内清单缺失属结构异常, 无法热更
+                    self.showHotTip("无需热更, 继续启动");
+                    self._finishHot();
+                    self.checkVersion();
+                    break;
                 case EV.ERROR_DOWNLOAD_MANIFEST:
                 case EV.ERROR_PARSE_MANIFEST:
-                    //服务器未发布热更/清单异常:跳过热更, 直接走版本检查
+                    //手机断流/服务端偶发失败很常见: 先重试, 不要一次失败就整次跳过热更
+                    if((self._hotManifestRetry || 0) < 2){
+                        self._hotManifestRetry = (self._hotManifestRetry || 0) + 1;
+                        console.error("[HotUpdate] 清单获取失败, 第" + self._hotManifestRetry + "次重试");
+                        setTimeout(function(){
+                            if(self._hotAm !== am || !cc.isValid(self.node)){ return; }
+                            try { am.checkUpdate(); } catch(e) {
+                                self.showHotTip("无需热更, 继续启动");
+                                self._finishHot();
+                                self.checkVersion();
+                            }
+                        }, 2000);
+                        break;
+                    }
                     self.showHotTip("无需热更, 继续启动");
                     self._finishHot();
                     self.checkVersion();
@@ -296,6 +313,8 @@ cc.Class({
                     if(rver && repCnt >= 3){
                         console.error("[HotUpdate] 版本" + rver + "已连续下载" + repCnt + "次仍未生效, 本次跳过热更");
                         self.showHotTip("更新异常, 跳过更新");
+                        //计数清零: 只跳过本次启动, 下次仍要重试, 否则该版本会被永久跳过(安卓常见"一直热更不了")
+                        cc.sys.localStorage.setItem("HotUpdateSameVersionCount", "0");
                         self._finishHot();
                         self.checkVersion();
                         break;

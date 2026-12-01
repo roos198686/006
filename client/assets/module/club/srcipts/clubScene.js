@@ -452,25 +452,29 @@ cc.Class({
         }
     },
 
-    //进场景固定先显示clubPage(俱乐部列表页),点击列表中的俱乐部才进入wfPage(玩法详情页)
+    //统一大厅:已加入俱乐部的玩家从大厅进入时直达总牌桌大厅,不显示clubPage;普通模式才显示俱乐部列表
     _clubAutoEnter:function(){
         var self = this;
         var cp = cc.find("Canvas/clubPage");
-        if(cp){ cp.active = true; }
-        this.openClubPanel(); //内部已展开"我的俱乐部"并渲染列表
+        if(cp){ cp.active = false; }
         cc.vv.http.sendRequest("/club_list",{
             account:cc.vv.userMgr.account,
             sign:cc.vv.userMgr.sign
         },function(ret){
             if(!cc.isValid(self.node)){ return; }
-            if(ret.errcode === 0){
-                self._myClubs = ret.clubs || [];
-                self._hallMode = (ret.hall_mode == 1);
-                if(self._clubState === "mine"){
-                    self._clubSetTop();
-                    self._clubRenderMine();
-                }
+            if(ret.errcode !== 0){
+                self.openClubPanel();
+                return;
             }
+            self._myClubs = ret.clubs || [];
+            self._hallMode = (ret.hall_mode == 1);
+            if(self._hallMode && self._myClubs.length > 0){
+                self._clubOpenHallEntry(self._myClubs[0]);
+                return;
+            }
+            self.openClubPanel();
+            self._clubSetTop();
+            self._clubRenderMine();
         });
     },
 
