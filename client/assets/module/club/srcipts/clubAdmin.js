@@ -21,6 +21,7 @@ var CLUB_ADMIN_ROUTES = {
     "/club_member/delete": "/club_admin/member_delete",
     "/club_member/kick": "/club_admin/member_kick",
     "/club_member/records": "/club_admin/member_records",
+    "/club_member/chain_records": "/club_admin/member_chain_records",
     "/club_member/bean_logs": "/club_admin/member_bean_logs",
     "/club_member/set_partner": "/club_admin/member_set_partner"
 };
@@ -1004,8 +1005,38 @@ cc.Class({
 
     // ============ 合伙人统计页 ============
 _bindPartnerStatsPage: function () {
+    var self = this;
     var page = this._pages.partnerStats;
     if (!page) return;
+    //战绩查询按钮: 场景里挂在 partnerStatsPage 下, 找不到时全场景兜底
+    var zeiji = page.getChildByName('btn_zeiji') || this._find('btn_zeiji', page);
+    if (zeiji) {
+        //场景里误放进 rowTpl 模板时: 运行时移出模板(否则模板被隐藏, 每行还会克隆出无效按钮),
+        //并用 Widget 固定到页面左上角(与列头同一行)
+        var pnode = zeiji.parent, inTpl = false;
+        while (pnode && pnode !== page) {
+            if (pnode.name === 'rowTpl') { inTpl = true; break; }
+            pnode = pnode.parent;
+        }
+        if (inTpl) {
+            zeiji.parent = page;
+            var zw = zeiji.getComponent(cc.Widget);
+            if (!zw) { zw = zeiji.addComponent(cc.Widget); }
+            zw.enabled = true;
+            zw.alignMode = cc.Widget.AlignMode.ON_WINDOW_RESIZE;
+            zw.isAlignLeft = true; zw.left = 4;
+            zw.isAlignTop = true; zw.top = 0;
+            zw.isAlignRight = false;
+            zw.isAlignBottom = false;
+            zw.isAlignHorizontalCenter = false;
+            zw.isAlignVerticalCenter = false;
+            zw.updateAlignment();
+        }
+        if (!zeiji._zeijiBound) {
+            zeiji._zeijiBound = true;
+            zeiji.on(cc.Node.EventType.TOUCH_END, function () { self._showZeijiQuery(); });
+        }
+    }
     var scroll = page.getChildByName('statsScroll');
     if (!scroll) return;
     var content = scroll.getChildByName('content');
@@ -1052,11 +1083,14 @@ _renderPartnerStats: function () {
         this._setLabel(row, 'name', p.name || '-');
         this._setLabel(row, 'uid', ownerN + '(' + p.owner_userid + ')');
         this._setLabel(row, 'members', String(p.member_count || 0));
-        this._setLabel(row, 'gems', String(Number(p.total_gems) || 0));
+        // 乐豆: 整链玩家宝宝豆+保险柜+未领取抽水/分成
+        this._setLabel(row, 'gems', String(Number(p.chain_total_gems != null ? p.chain_total_gems : p.total_gems) || 0));
         this._setRatioLabel(row, this._ratioText(p, this._isTopClub()));
         this._setLabel(row, 'rake', String(Number(p.today_rake) || 0));
-        this._setLabel(row, 'profit', String(Number(p.today_partner_profit) || 0));
-        this._setLabel(row, 'total', String(Number(p.total_partner_profit) || 0));
+        // 今日收益: 今日对局盈亏(不含抽水)
+        this._setLabel(row, 'profit', String(Number(p.today_game_profit != null ? p.today_game_profit : p.today_partner_profit) || 0));
+        // 累计收益: 今日盈亏 + 今日抽水
+        this._setLabel(row, 'total', String(Number(p.total_game_profit != null ? p.total_game_profit : p.total_partner_profit) || 0));
         //牌局数: 该合伙人及其所有下级产生的房间总数(一个房间号算一个牌局)
         this._setLabel(row, 'games', String(Number(p.game_count) || 0));
         var btn = row.getChildByName('btn_detail');
@@ -2179,7 +2213,7 @@ _bindRewardPage: function () {
         // 分页条是场景里的节点, 提前创建列表后要把它提到最上层
         if (pagerBar) { pagerBar.setSiblingIndex(content.childrenCount - 1); }
 
-        content._popupScroll = { view: view, sv: sv, list: list, viewW: viewW, viewH: viewH };
+        content._popupScroll = { view: view, sv: sv, list: list, viewW: viewW, viewH: viewH, topY: topY, bottomY: bottomY };
         return content._popupScroll;
     },
 
@@ -2315,13 +2349,39 @@ _bindRewardPage: function () {
         return eb ? (eb.string || "") : "";
     },
 
+    //战绩流水按天聚合: 局数=条数, 赢/输=条数, 输赢分=amount合计
+    _aggregateRecordRows: function (list) {
+        var rows = [];
+        var days = [], map = {};
+        for (var i = 0; i < (list || []).length; i++) {
+            var r = list[i];
+            var d = r.create_time ? new Date(r.create_time * 1000) : null;
+            var key = d ? (d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate()) : "未知日期";
+            if (!map[key]) { map[key] = { day: key, rounds: 0, win: 0, lose: 0, score: 0 }; days.push(map[key]); }
+            var g = map[key];
+            var amt = Number(r.amount) || 0;
+            g.rounds++;
+            if (amt > 0) { g.win++; } else if (amt < 0) { g.lose++; }
+            g.score += amt;
+        }
+        for (var j = 0; j < days.length; j++) {
+            var g2 = days[j];
+            rows.push([g2.day, g2.rounds, g2.win, g2.lose, g2.score]);
+        }
+        return rows;
+    },
+
     _showMemberRecords: function (member) {
         var self = this;
         var win = this._openPopup("memberRecordsWin", { member: member });
         if (!win) { return; }
         var panel = this._popupPanel(win);
         var content = panel.getChildByName("content");
-        this._setNodeLabel(panel.getChildByName("titleLabel"), "战绩 - " + member.name);
+        //从战绩查询弹窗复用时, 先收起查询工具条并还原列表高度
+        var zeijiBar = content.getChildByName("zeijiBar");
+        if (zeijiBar) { zeijiBar.active = false; }
+        this._resetPopupScroll(content);
+        this._setNodeLabel(this._popupTitle(panel), "战绩 - " + member.name);
         this._setNodeLabel(content.getChildByName("tipLabel"), member.name + " (ID:" + member.userid + ")");
         this._setAvatar(content, "avatar", member.headimg, member.userid);
         this._fillPopupList(content, []);
@@ -2330,30 +2390,177 @@ _bindRewardPage: function () {
             userid: member.userid
         }, function (ret) {
             var rows = [];
-            if (ret && ret.errcode === 0) {
-                var list = ret.data || [];
-                //接口返回的是「对局结算」流水, 按天聚合: 局数=条数, 赢/输=条数, 输赢分=amount合计
-                var days = [], map = {};
-                for (var i = 0; i < list.length; i++) {
-                    var r = list[i];
-                    var d = r.create_time ? new Date(r.create_time * 1000) : null;
-                    var key = d ? (d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate()) : "未知日期";
-                    if (!map[key]) { map[key] = { day: key, rounds: 0, win: 0, lose: 0, score: 0 }; days.push(map[key]); }
-                    var g = map[key];
-                    var amt = Number(r.amount) || 0;
-                    g.rounds++;
-                    if (amt > 0) { g.win++; } else if (amt < 0) { g.lose++; }
-                    g.score += amt;
-                }
-                for (var j = 0; j < days.length; j++) {
-                    var g2 = days[j];
-                    rows.push([g2.day, g2.rounds, g2.win, g2.lose, g2.score]);
-                }
-            }
+            if (ret && ret.errcode === 0) { rows = self._aggregateRecordRows(ret.data || []); }
             if (rows.length === 0) { rows.push(["暂无战绩", "", "", "", ""]); }
             self._fillPopupList(content, rows);
         });
     },
+
+    // ============ 战绩查询(按玩家ID查整链战绩) ============
+    _showZeijiQuery: function () {
+        var win = this._openPopup("memberRecordsWin", { zeiji: true });
+        if (!win) { return; }
+        var panel = this._popupPanel(win);
+        var content = panel.getChildByName("content");
+        this._setNodeLabel(this._popupTitle(panel), "战绩查询");
+        //查询模式不需要头像/提示文字
+        var av = panel.getChildByName("avatar") || content.getChildByName("avatar");
+        if (av) { av.active = false; }
+        var tip = content.getChildByName("tipLabel");
+        if (tip) { tip.active = false; }
+        this._ensureZeijiInput(content);
+        this._fillPopupList(content, [["输入玩家ID后点击查询", "", "", "", ""]]);
+        this._applyZeijiScroll(content);
+    },
+
+    //运行期创建「玩家ID + 查询」工具条(场景里没有 EditBox 节点)
+    _ensureZeijiInput: function (content) {
+        var self = this;
+        var bar = content.getChildByName("zeijiBar");
+        if (!bar) {
+            //工具条放在列头下方, 位置随场景列头计算
+            var headerBottom = null;
+            for (var i = 0; i < content.childrenCount; i++) {
+                var c = content.children[i];
+                if (c.name.indexOf("col") === 0) {
+                    var bottom = c.y - c.height / 2;
+                    if (headerBottom === null || bottom < headerBottom) { headerBottom = bottom; }
+                }
+            }
+            var barY = (headerBottom === null) ? 294 : (headerBottom - 34);
+            content._zeijiBarY = barY;
+
+            bar = new cc.Node("zeijiBar");
+            bar.setContentSize(700, 56);
+            bar.setPosition(0, barY);
+            content.addChild(bar);
+
+            var inputN = new cc.Node("zeijiInput");
+            inputN.setContentSize(400, 56);
+            inputN.setPosition(-90, 0);
+            bar.addChild(inputN);
+            var ig = inputN.addComponent(cc.Graphics);
+            ig.fillColor = cc.color(30, 30, 30, 220);
+            ig.roundRect(-200, -28, 400, 56, 8);
+            ig.fill();
+            ig.strokeColor = cc.color(120, 120, 120, 255);
+            ig.lineWidth = 2;
+            ig.roundRect(-200, -28, 400, 56, 8);
+            ig.stroke();
+
+            var textN = new cc.Node("textLabel");
+            textN.setContentSize(380, 56);
+            textN.setAnchorPoint(0, 0.5);
+            textN.setPosition(-190, 0);
+            textN.addComponent(cc.Label);
+            var tl = textN.getComponent(cc.Label);
+            tl.fontSize = 26; tl.lineHeight = 32;
+            tl.horizontalAlign = cc.Label.HorizontalAlign.LEFT;
+            tl.verticalAlign = cc.Label.VerticalAlign.CENTER;
+            textN.color = cc.color(255, 255, 255, 255);
+            inputN.addChild(textN);
+
+            var phN = new cc.Node("placeholderLabel");
+            phN.setContentSize(380, 56);
+            phN.setAnchorPoint(0, 0.5);
+            phN.setPosition(-190, 0);
+            phN.addComponent(cc.Label);
+            var pl = phN.getComponent(cc.Label);
+            pl.fontSize = 26; pl.lineHeight = 32;
+            pl.horizontalAlign = cc.Label.HorizontalAlign.LEFT;
+            pl.verticalAlign = cc.Label.VerticalAlign.CENTER;
+            pl.string = "输入玩家ID查询战绩";
+            phN.color = cc.color(150, 150, 150, 255);
+            inputN.addChild(phN);
+
+            var eb = inputN.addComponent(cc.EditBox);
+            eb.textLabel = tl;
+            eb.placeholderLabel = pl;
+            eb.placeholder = "输入玩家ID查询战绩";
+            eb.maxLength = 12;
+            eb.inputMode = cc.EditBox.InputMode.NUMERIC;
+            eb.returnType = cc.EditBox.KeyboardReturnType.DONE;
+            content._zeijiEditBox = eb;
+            //键盘"完成/回车"直接查询
+            eb.node.on("editing-did-ended", function () { self._queryZeijiRecords(content); });
+
+            var btnN = new cc.Node("zeijiQueryBtn");
+            btnN.setContentSize(160, 56);
+            btnN.setPosition(210, 0);
+            bar.addChild(btnN);
+            var bg = btnN.addComponent(cc.Graphics);
+            bg.fillColor = cc.color(60, 150, 235, 255);
+            bg.roundRect(-80, -28, 160, 56, 8);
+            bg.fill();
+            var lbN = new cc.Node("Label");
+            lbN.addComponent(cc.Label);
+            var lb = lbN.getComponent(cc.Label);
+            lb.string = "查询"; lb.fontSize = 28; lb.lineHeight = 34;
+            lbN.color = cc.color(255, 255, 255, 255);
+            btnN.addChild(lbN);
+            btnN.on(cc.Node.EventType.TOUCH_END, function () { self._queryZeijiRecords(content); });
+
+            content._zeijiBar = bar;
+        }
+        bar.active = true;
+        //工具条置顶, 避免被列表/分页条盖住
+        bar.setSiblingIndex(content.childrenCount - 1);
+        return bar;
+    },
+
+    //查询模式: 收起列表顶部, 给工具条让出空间
+    _applyZeijiScroll: function (content) {
+        var sc = content._popupScroll;
+        if (!sc) { return; }
+        var barY = content._zeijiBarY != null ? content._zeijiBarY : 294;
+        var topY = barY - 28 - 6;
+        var h = Math.max(120, topY - sc.bottomY);
+        sc.viewH = h;
+        sc.view.setContentSize(sc.viewW, h);
+        sc.view.setPosition(0, topY - h / 2);
+        sc.list.setPosition(0, h / 2);
+        if (content._popupRows) { this._fillPopupList(content, content._popupRows, true); }
+    },
+
+    //还原列表高度(从查询模式切回成员战绩)
+    _resetPopupScroll: function (content) {
+        var sc = content ? content._popupScroll : null;
+        if (!sc || sc.topY == null) { return; }
+        var h = Math.max(120, sc.topY - sc.bottomY);
+        sc.viewH = h;
+        sc.view.setContentSize(sc.viewW, h);
+        sc.view.setPosition(0, sc.topY - h / 2);
+        sc.list.setPosition(0, h / 2);
+    },
+
+    _queryZeijiRecords: function (content) {
+        if (!content) { return; }
+        var eb = content._zeijiEditBox;
+        var uid = eb ? parseInt(String(eb.string || "").trim()) : 0;
+        if (!(uid > 0)) {
+            this._fillPopupList(content, [["请输入正确的玩家ID", "", "", "", ""]]);
+            return;
+        }
+        //失焦(editing-did-ended)和点按钮可能同时触发, 800ms 内同一ID只查一次
+        var now = Date.now();
+        if (content._zeijiLastUid === uid && now - (content._zeijiLastAt || 0) < 800) { return; }
+        content._zeijiLastUid = uid;
+        content._zeijiLastAt = now;
+        var self = this;
+        this._fillPopupList(content, [["查询中...", "", "", "", ""]]);
+        clubReq("/club_member/chain_records", {
+            club_id: this._clubId,
+            userid: uid
+        }, function (ret) {
+            var rows = [];
+            if (ret && ret.errcode === 0) { rows = self._aggregateRecordRows(ret.data || []); }
+            if (rows.length === 0) {
+                rows.push([(ret && ret.errmsg) ? ret.errmsg : "暂无战绩", "", "", "", ""]);
+            }
+            self._fillPopupList(content, rows);
+        });
+    },
+
 
     _showMemberBeanLogs: function (member) {
         var self = this;
